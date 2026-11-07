@@ -13,6 +13,7 @@ import {moveAction,moveTools} from './moves.js';
 import {contentAction,contentTools} from './content-mutations.js';
 import {authorizeReplacementCreate} from './replacements.js';
 import {knowledgeAction,knowledgeTools,knowledgeTransportAllowed} from './knowledge.js';
+import {discussionTool,discussionPrompt,discussionResource,readDiscussionResource,DISCUSSION_URI} from './discussion-prompt.js';
 
 const S=(description,extra={})=>({type:'string',description,...extra});
 const requestId=S('本次操作的稳定唯一请求号；恢复时沿用原号',{minLength:1,maxLength:200});
@@ -44,7 +45,7 @@ const extra=[
   write('ima_export_media','把原文导出到私有材料区，返回下载引用及校验结果，不写服务器或用户的任意本机路径。',{media_id:ident('媒体ID')},['media_id']),
   read('ima_governance','读取共享政策、绑定、知识索引和版本；不修改分类政策。',{action:{type:'string',enum:['policy.get','bindings.get','cloud.verify','index.lookup','entry.get','directory.list']},primary_category:S('可选一级分类，用于目录树'),entry_id:S('稳定知识UUID'),version:S('版本号'),include_content:{type:'boolean'}},['action']),
 ];
-export const TOOLS=[...existing,...extra,...cardTools,...directoryTools,...moveTools,...contentTools,...knowledgeTools];
+export const TOOLS=[...existing,...extra,...cardTools,...directoryTools,...moveTools,...contentTools,...knowledgeTools,discussionTool];
 export function validateArgs(value,schema,path='arguments'){
   if(schema.type==='object'){
     if(!value||typeof value!=='object'||Array.isArray(value))throw Error(path+' 必须是对象');
@@ -170,16 +171,24 @@ async function mcp(request,env,bridgeAuthenticated=false){
   const message=await bodyJson(request),{id=null,method,params={}}=message;
   if(message.jsonrpc!=='2.0'||typeof method!=='string'||!params||typeof params!=='object')return json({jsonrpc:'2.0',id,error:{code:-32600,message:'Invalid request'}},400);
   const ok=result=>json({jsonrpc:'2.0',id,result});
-  if(method==='server/discover')return ok({supportedVersions:['2026-07-28'],capabilities:{tools:{}}});
-  if(method==='initialize')return ok({protocolVersion:params.protocolVersion||'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'ima-knowledge-cloud',version:'2.6.1'},instructions:'每次保存或补充先调用ima_knowledge_policy核对真实能力和目标绑定，并结合ima_knowledge_search及原生检索读取候选全文。没有相同对象才用ima_knowledge_ingest新建；已有已登记主卡更新和多卡归并使用ima_knowledge_consolidate，先预览再按实际授权执行。概念标题只用名称，独立问题用完整问句；同一具体事物整合成完整主卡，保留来源、论证、分歧及历史。多张既有卡移除和重大改写先展示具体方案取得真实用户确认。verification_pending沿原request_id和完整载荷reconcile分段继续，不另起写入；成功收据、主卡读回及相应清理/索引核验齐全才完成。未登记旧卡或能力未就绪时保留预览。archive保留原貌，图片及目录仍遵守独立门禁。'});
+  if(method==='server/discover')return ok({supportedVersions:['2026-07-28'],capabilities:{tools:{},resources:{}}});
+  if(method==='initialize')return ok({protocolVersion:params.protocolVersion||'2025-03-26',capabilities:{tools:{},resources:{}},serverInfo:{name:'ima-knowledge-cloud',version:'2.6.1'},instructions:'在已选择本插件的讨论中，形成可复用的结论、解释、方法或经验后先完成实质回答，再以ima_offer_knowledge_save展示归纳入库按钮；同主题每次继续追问并答完后再次展示。不按轮数或字数机械触发。展示和继续追问不授权写入；用户点击按钮或明确要求入库后才沿统一流程保存截至最新一轮的同主题讨论。保存完成后有新知识才再次提示，闲聊、澄清及无新内容的确认不提示；用户要求停止提示时遵从。宿主未显示按钮时用一句可回复的文字提示，不伪装已显示按钮。每次保存或补充先调用ima_knowledge_policy核对真实能力和目标绑定，并结合ima_knowledge_search及原生检索读取候选全文。没有相同对象才用ima_knowledge_ingest新建；已有已登记主卡更新和多卡归并使用ima_knowledge_consolidate，先预览再按实际授权执行。概念标题只用名称，独立问题用完整问句；同一具体事物整合成完整主卡，保留来源、论证、分歧及历史。多张既有卡移除和重大改写先展示具体方案取得真实用户确认。verification_pending沿原request_id和完整载荷reconcile分段继续，不另起写入；成功收据、主卡读回及相应清理/索引核验齐全才完成。未登记旧卡或能力未就绪时保留预览。archive保留原貌，图片及目录仍遵守独立门禁。'});
   if(method.startsWith('notifications/'))return new Response(null,{status:202});
   if(method==='ping')return ok({});
-  if(method==='tools/list')return ok({tools:TOOLS.map(({name,description,inputSchema,annotations})=>({name,description,inputSchema,annotations}))});
+  if(method==='tools/list')return ok({tools:TOOLS.map(({name,description,inputSchema,annotations,title,_meta})=>({name,description,inputSchema,annotations,...(title?{title}:{}),...(_meta?{_meta}:{})}))});
+  if(method==='resources/list')return ok({resources:[discussionResource]});
+  if(method==='resources/read'){
+    if(!authenticated(request)&&!bridgeAuthenticated)return json({jsonrpc:'2.0',id,error:{code:-32001,message:'需要ChatGPT所有者身份'}},401);
+    if(params.uri!==DISCUSSION_URI)return json({jsonrpc:'2.0',id,error:{code:-32002,message:'Unknown resource'}});
+    return ok({contents:[readDiscussionResource()]});
+  }
   if(method!=='tools/call')return json({jsonrpc:'2.0',id,error:{code:-32601,message:'Method not found'}});
   if(!authenticated(request)&&!bridgeAuthenticated)return json({jsonrpc:'2.0',id,error:{code:-32001,message:'需要ChatGPT所有者身份'}},401);
   const def=TOOLS.find(t=>t.name===params.name);if(!def)return ok({isError:true,content:[{type:'text',text:'未知工具'}]});
   try{
-    const args=params.arguments??{};validateArgs(args,def.inputSchema);const result=await dispatch(def.name,args,context(env));
+    const args=params.arguments??{};validateArgs(args,def.inputSchema);
+    if(def.name===discussionTool.name){const result=discussionPrompt(args);return ok({content:[{type:'text',text:result.message+' 主题：'+result.topic+'。若未显示按钮，可直接回复“现在归纳入库”。'}],structuredContent:result});}
+    const result=await dispatch(def.name,args,context(env));
     const bad=!['succeeded','preview','already_indexed','tombstoned'].includes(result.status);
     const blocks=[{type:'text',text:clean(JSON.stringify(result),env)}];
     if(def.name==='ima_card_status'&&args.include_content&&Array.isArray(result.card?.images)){
