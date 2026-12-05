@@ -1,6 +1,7 @@
 import {nativeHeaders,sessionAction} from './ima-session.js';
 import {loadNativeSession} from './ima-session-vault.js';
 import {sha256,stable} from './storage.js';
+import {readJson} from './ima-bytes.js';
 
 export async function readTextOriginal(ctx,media_id){
  const need=(ok,msg,status='verification_pending')=>{if(!ok)throw Object.assign(Error(msg),{status});};
@@ -26,10 +27,7 @@ async function nativeJson(ctx,current,path,body){
   const fetcher=ctx.nativeFetcher||globalThis.fetch.bind(globalThis);
   const r=await fetcher('https://ima.qq.com'+path,{method:'POST',headers:nativeHeaders(current),body:JSON.stringify(body),redirect:'manual',signal:AbortSignal.timeout(20000)});
   if(!r.ok||r.redirected){await r.body?.cancel();return {status:'unavailable',http:r.status};}
-  const reader=r.body?.getReader();if(!reader)return {status:'unavailable'};let size=0;const chunks=[];
-  try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>1048576){await reader.cancel();return {status:'unavailable'};}chunks.push(value);}}finally{reader.releaseLock();}
-  const bytes=new Uint8Array(size);let at=0;for(const c of chunks){bytes.set(c,at);at+=c.length;}
-  const d=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  const d=await readJson(r.body,1048576);
   if(!d||typeof d!=='object'||Array.isArray(d)||!Number.isSafeInteger(d.code))return {status:'unavailable'};
   const layers=[d];let next=d.data;
   while(next!==undefined){if(!next||typeof next!=='object'||Array.isArray(next)||layers.length>=4)return {status:'unavailable'};if(Object.hasOwn(next,'code')&&(!Number.isSafeInteger(next.code)||next.code!==d.code))return {status:'unavailable'};layers.push(next);next=next.data;}

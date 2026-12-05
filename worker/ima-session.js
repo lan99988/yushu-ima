@@ -1,4 +1,5 @@
 import {sha256,stable,withShortLease} from './storage.js';
+import {readJson} from './ima-bytes.js';
 import {saveNativeSession,loadNativeSession,nativeSessionStatus,forgetNativeSession,updateNativeSession} from './ima-session-vault.js';
 
 const root=ctx=>ctx.baseStore||ctx.store;
@@ -62,7 +63,7 @@ export async function sessionAction(action,q,ctx){
    try{
     const updated=await updateNativeSession(ctx,async current=>{
      const a=current.account_info,headers=nativeHeaders(current);
-     const fetcher=ctx.sessionFetcher||globalThis.fetch;
+     const fetcher=ctx.sessionFetcher||((...args)=>globalThis.fetch(...args));
      // A refresh validates the new login without reading or mutating knowledge.
      // Never retry it automatically: some providers rotate refresh tokens.
      let response;
@@ -72,12 +73,7 @@ export async function sessionAction(action,q,ctx){
      if(response.status===401||response.status===403){authenticationRejected=true;await response.body?.cancel();throw fail('unavailable','ima_reauthorization_required');}
      if(!response.ok){await response.body?.cancel();throw fail('unavailable','ima_session_provider_unavailable');}
      if(Number(response.headers.get('content-length')||0)>65536){await response.body?.cancel();throw fail('unavailable','ima_session_invalid_response');}
-     const reader=response.body?.getReader();if(!reader)throw fail('unavailable','ima_session_invalid_response');
-     const chunks=[];let size=0;
-     try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>65536){await reader.cancel();throw fail('unavailable','ima_session_invalid_response');}chunks.push(value);}}
-     finally{reader.releaseLock();}
-     const bytes=new Uint8Array(size);let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.length;}
-     let d;try{d=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));}catch{throw fail('unavailable','ima_session_invalid_response');}
+     let d;try{d=await readJson(response.body,65536);}catch{throw fail('unavailable','ima_session_invalid_response');}
      if(!d||d.code!==0){authenticationRejected=[600001,600002,600003,41,110031].includes(d?.code);throw fail('unavailable',authenticationRejected?'ima_reauthorization_required':'ima_session_provider_rejected');}
      const data=d.data&&typeof d.data==='object'?d.data:d;
      if(typeof data.token!=='string'||!data.token||data.token.length>32768)throw fail('unavailable','ima_session_invalid_response');

@@ -1,4 +1,5 @@
 import {nativeHeaders} from './ima-session.js';
+import {readJson} from './ima-bytes.js';
 
 const ORIGIN='https://ima.qq.com',MAX_BYTES=2*1024*1024,TIMEOUT_MS=30000,MAX_PAGES=1000;
 const ENDPOINTS=Object.freeze({list:'/cgi-bin/knowledge_tab_reader/get_knowledge_list',move:'/cgi-bin/knowledge_tab_sse/move_knowledge',resume:'/cgi-bin/knowledge_tab_sse/resume_cross_kb_op'});
@@ -18,14 +19,12 @@ function deadline(){
  return {signal:controller.signal,run:p=>Promise.race([p,expired]),close:()=>clearTimeout(timer)};
 }
 
-async function readJSON(response,clock){
- check(Number(response.headers.get('content-length')||0)<=MAX_BYTES);
- const reader=response.body?.getReader();check(reader);
- const decoder=new TextDecoder('utf-8',{fatal:true});let text='',size=0;
- try{
-  for(;;){const {value,done}=await clock.run(reader.read());if(done)break;size+=value.byteLength;check(size<=MAX_BYTES);text+=decoder.decode(value,{stream:true});}
-  text+=decoder.decode();return JSON.parse(text);
- }finally{stop(reader);reader.releaseLock();}
+function readJSON(response,clock){
+ if (!(Number(response.headers.get('content-length') || 0) <= MAX_BYTES)) {
+  stop(response.body);
+  check(false);
+ }
+ return readJson(response.body, MAX_BYTES, reader => clock.run(reader.read()));
 }
 
 function payload(raw){

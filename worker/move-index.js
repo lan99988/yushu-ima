@@ -1,4 +1,4 @@
-import {stable,withShortLease} from './storage.js';
+import {listDocuments,stable,withShortLease} from './storage.js';
 
 // Library -> card -> entry-governance is the lock order. Nested governance
 // commits reuse the caller's fenced library lease instead of acquiring it again.
@@ -36,8 +36,8 @@ export async function projectCurrentLocation(ctx,row,kb_id,media_id=row.media_id
 }
 
 export async function collectionRows(ctx,collection){
- const rows=[];let cursor='';const seen=new Set();
- do{const page=await ctx.store.list(collection,{limit:100,cursor});rows.push(...page.items);if(!page.has_more)break;if(!page.next_cursor||seen.has(page.next_cursor))throw Error('move_index_pagination_incomplete');seen.add(page.next_cursor);cursor=page.next_cursor;}while(true);
+ const rows=[];
+ for await(const row of listDocuments(ctx.store,collection,{error:'move_index_pagination_incomplete'}))rows.push(row);
  return rows;
 }
 

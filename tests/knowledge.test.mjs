@@ -22,7 +22,8 @@ test('legacy unknown ingest reconciles its original versioned filename and recei
 });
 test('a legacy governance reservation made before an ingest operation also retains its original filename',async()=>{
  const c=context(),q=request('pre-reserved'),p=await run({...q,execute:false},c),{governance}=await import('../worker/governance.js'),{sha256}=await import('../worker/storage.js');
- const request_id='ki_'+await sha256('formal:'+q.request_id),g={action:'entry.prepare',policy_version:'1.0.0',request_id,entry:p.entry};
+ const legacyEntry={...p.entry,body:p.entry.body+'\n\n## 材料性质与来源\n\n- 作者观点：pre-reserved；定位：正文；主张者：作者；语境：信息学习'};
+ const request_id='ki_'+await sha256('formal:'+q.request_id),g={action:'entry.prepare',policy_version:'1.0.0',request_id,entry:legacyEntry};
  const old=await governance('entry.prepare',g,c);assert.equal(old.status,'preview');const r=await run(q,c);assert.equal(r.status,'succeeded',JSON.stringify(r));assert.equal(r.object.filename,old.transport_request.filename);assert.equal(c.transport.content,old.transport_request.content);
 });
 
@@ -38,6 +39,33 @@ test('object search tolerates an unfinished reservation without hiding its ident
  assert.equal(pending.status,'succeeded',JSON.stringify(pending));
  assert.deepEqual(pending.items,[reservation]);
  assert.deepEqual(await c.store.get('knowledge_objects',reservation.object_key),reservation);
+});
+
+test('a failed first creation releases its placeholder for a new authorized request', async () => {
+ const c = context(), q = request('rejected-create');
+ const invoke = c.invoke.bind(c);
+ c.invoke = async (domain, args) => args.action === 'text.create'
+   ? {status: 'invalid_input'} : invoke(domain, args);
+ assert.equal((await run(q, c)).status, 'failed');
+ assert.equal(await c.store.get('knowledge_objects', q.object.key), null);
+ c.invoke = invoke;
+ assert.equal((await run(request('new-create'), c)).status, 'succeeded');
+});
+
+test('a first creation can resume the same request after reserving an object but before saving the operation', async () => {
+ const c = context(), q = request('interrupted-create');
+ const write = c.store.fencedWrite.bind(c.store);
+ c.store.fencedWrite = async (method, collection, ...args) => {
+  if (collection === 'knowledge_operations') throw Error('interrupted operation write');
+  return write(method, collection, ...args);
+ };
+ assert.equal((await run(q, c)).status, 'unavailable');
+ assert.equal(c.calls.length, 0);
+ c.store.fencedWrite = write;
+ assert.equal((await run({...q, reconcile: true}, c)).status, 'blocked');
+ assert.equal(c.calls.length, 0);
+ assert.equal((await run(q, c)).status, 'succeeded');
+ assert.equal(c.calls.filter(call => call.q.execute && !call.q.reconcile).length, 1);
 });
 test('preview has no writes and a stable object identity ignores source identity',async()=>{
  const c=context(),q=request();q.execute=false;const p=await run(q,c);assert.equal(p.status,'preview');assert.equal(c.calls.length,0);assert.equal((await c.store.list('knowledge_operations')).items.length,0);

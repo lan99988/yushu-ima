@@ -1,23 +1,16 @@
 import RELEASE from '../assets/governance-1.1.0.json' with {type:'json'};
 import {settings,sha,packed,fail} from './governance.js';
-import {withShortLease} from './storage.js';
+import {listDocuments,withShortLease} from './storage.js';
 
 // Release policy bytes are packed(policy, 2) + LF, shared with the local client.
 export const policyRelease=RELEASE;
 
 async function freezeLegacyReservations(ctx,scope,snapshot){
  for(const collection of ['governance_requests','governance_reservations']){
-  let cursor='';const seen=new Set();
-  do{
-   const page=await ctx.store.list(collection,{prefix:scope+':',limit:100,cursor});
-   for(const {key,value} of page.items){
-    if(value.transaction_snapshot)continue;
-    if(!await ctx.store.compareAndSwap(collection,key,value,{...value,signature_version:'1.0',transaction_snapshot:snapshot}))fail('reservation_changed_during_upgrade','conflict');
-   }
-   if(!page.has_more)break;
-   if(!page.next_cursor||seen.has(page.next_cursor))fail('reservation_pagination_invalid','unavailable');
-   cursor=page.next_cursor;seen.add(cursor);
-  }while(true);
+  for await(const {key,value} of listDocuments(ctx.store,collection,{prefix:scope+':',error:'reservation_pagination_invalid'})){
+   if(value.transaction_snapshot)continue;
+   if(!await ctx.store.compareAndSwap(collection,key,value,{...value,signature_version:'1.0',transaction_snapshot:snapshot}))fail('reservation_changed_during_upgrade','conflict');
+  }
  }
 }
 

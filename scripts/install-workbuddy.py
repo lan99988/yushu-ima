@@ -15,6 +15,7 @@ import argparse
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 SKILL_NAME = 'ima-cloud'
@@ -24,6 +25,60 @@ SERVER_NAME = 'yushu-ima'
 def fail(message):
     print('错误：' + message, file=sys.stderr)
     raise SystemExit(1)
+
+
+def read_config(config):
+    if not config.exists():
+        return {}
+    try:
+        data = json.loads(config.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        fail('无法读取有效的 JSON 配置 %s' % config)
+    if not isinstance(data, dict) or not isinstance(data.get('mcpServers', {}), dict):
+        fail('配置文件及其中的 mcpServers 必须是 JSON 对象')
+    return data
+
+
+def install_files(skill_src, skill_dst, config, payload):
+    skills_dir = skill_dst.parent.resolve()
+    if skill_dst.is_symlink() or skill_dst.resolve().parent != skills_dir or config.resolve().is_relative_to(skill_dst.resolve()):
+        fail('请为技能目录和配置文件使用独立的安装路径')
+    config.parent.mkdir(parents=True, exist_ok=True)
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix='.ima-install-', dir=skills_dir)).resolve()
+    candidate, previous = staging / 'new', staging / 'previous'
+    output_path = None
+    committed = False
+    try:
+        shutil.copytree(skill_src, candidate)
+        with tempfile.NamedTemporaryFile(dir=config.parent, mode='w', encoding='utf-8', delete=False) as output:
+            output_path = Path(output.name)
+            output.write(payload)
+        if config.exists():
+            backup = config.with_name(config.name + '.bak')
+            shutil.copy2(config, backup)
+            print('已备份原配置：%s' % backup)
+        if skill_dst.exists():
+            skill_dst.rename(previous)
+        installed = False
+        try:
+            candidate.rename(skill_dst)
+            installed = True
+            output_path.replace(config)
+        except OSError:
+            if installed:
+                skill_dst.rename(candidate)
+            if previous.exists():
+                previous.rename(skill_dst)
+            raise
+        committed = True
+    finally:
+        if output_path is not None:
+            output_path.unlink(missing_ok=True)
+        if (committed or not previous.exists()) and staging.parent == skills_dir:
+            shutil.rmtree(staging)
+        elif previous.exists():
+            print('原技能保留在：%s' % previous, file=sys.stderr)
 
 
 def main():
@@ -62,22 +117,7 @@ def main():
         print('\n[dry-run] 未写入任何文件')
         return
 
-    if skill_dst.exists():
-        shutil.rmtree(skill_dst)
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(skill_src, skill_dst)
-
-    config.parent.mkdir(parents=True, exist_ok=True)
-    data = {}
-    if config.exists():
-        try:
-            data = json.loads(config.read_text(encoding='utf-8'))
-        except json.JSONDecodeError:
-            fail('现有的 %s 不是合法 JSON，先修好再运行' % config)
-        backup = config.with_name(config.name + '.bak')
-        shutil.copy2(config, backup)
-        print('已备份原配置：%s' % backup)
-
+    data = read_config(config)
     servers = data.setdefault('mcpServers', {})
     servers[SERVER_NAME] = {
         'command': sys.executable or 'python',
@@ -89,7 +129,13 @@ def main():
             'IMA_CLOUD_TIMEOUT': '120',
         },
     }
-    config.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    try:
+        payload = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + '\n'
+        install_files(skill_src, skill_dst, config, payload)
+    except ValueError:
+        fail('配置文件包含 JSON 不支持的值')
+    except OSError as error:
+        fail('安装文件操作失败，错误码 %s' % error.errno)
 
     print('\n完成。接下来：')
     print('1. 重开一轮 WorkBuddy 对话')

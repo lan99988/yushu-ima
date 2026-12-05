@@ -15,7 +15,7 @@
     "drizzle-orm": "0.45.2",
     "esbuild": "0.25.12"
   },
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "ima knowledge assistant: portable agent client, plugin skills and private cloud MCP service",
   "engines": {
     "node": ">=22.13.0"
