@@ -1,4 +1,4 @@
-import {sha256,stable,withServiceControls} from './storage.js';
+import {listDocuments,sha256,stable,withServiceControls} from './storage.js';
 import {settings} from './governance.js';
 export async function adminAction(q,ctx){
   if(['publication','begin','knowledge_policy','knowledge_image_acceptance'].includes(q.action)&&!ctx.serviceControlsHeld)return withServiceControls(ctx,controls=>adminAction(q,{...controls,store:controls.serviceControlStore,serviceControlsHeld:true}));
@@ -32,7 +32,8 @@ export async function adminAction(q,ctx){
   }
   if(action==='backup'){
     const collections=['settings','operations','locks','governance_index','governance_requests','governance_reservations','cards','card_tasks','card_history','card_routes','card_dispatches','directories','directory_plans','directory_plan_history','policy_releases','governance_snapshots','knowledge_objects','knowledge_history','knowledge_operations','knowledge_transports'];
-    const documents=[];for(const collection of collections){let cursor='';do{const page=await store.list(collection,{limit:200,cursor});documents.push(...page.items.map(x=>({collection,...x})));cursor=page.has_more?page.next_cursor:'';}while(cursor);}
+    const documents=[];
+    for(const collection of collections)for await(const row of listDocuments(store,collection,{limit:200}))documents.push({collection,...row});
     return {status:'succeeded',exported_at:new Date().toISOString(),documents};
   }
   if(action==='begin'){

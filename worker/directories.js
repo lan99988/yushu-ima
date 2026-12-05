@@ -1,19 +1,25 @@
+import {scanDirectories} from './directory-routing.js';
 import {settings,fail,requiredText} from './governance.js';
-import {withShortLease,sha256,stable} from './storage.js';
+import {listDocuments,withShortLease,sha256,stable} from './storage.js';
 
 const now=()=>new Date().toISOString();
 const string={type:'string',minLength:1,maxLength:1000};
 const workspace={type:'string',enum:['formal','isolated']};
 const tool=(name,description,properties,required,readOnlyHint=false)=>({name,description,inputSchema:{type:'object',properties:{...properties,workspace},required,additionalProperties:false},annotations:{readOnlyHint,destructiveHint:false,idempotentHint:true,openWorldHint:true}});
 export const directoryTools=[
- tool('ima_folder_plan','查询已有目录并提出本批带编号完整路径；只保存提案，不创建远端目录。修改方案后必须重新询问用户。',{primary_category:string,paths:{type:'array',minItems:1,maxItems:100,items:{type:'object',properties:{topics:{type:'array',minItems:1,items:{type:'string',minLength:1,maxLength:80}},purpose:string,card_ids:{type:'array',items:string}},required:['topics','purpose'],additionalProperties:false}},plan_id:string,expected_revision:{type:'integer',minimum:1}},['primary_category','paths']),
- tool('ima_folder_apply','用户确认本批具体路径后才创建、逐层读回并登记；拒绝则不创建。confirmation是宿主记录的真实用户回复，不是核实后入库的泛化授权。未知结果沿原提案reconcile。',{plan_id:string,revision:{type:'integer',minimum:1},decision:{type:'string',enum:['confirm','decline']},confirmation:{type:'string',minLength:1,maxLength:4000},reconcile:{type:'boolean'}},['plan_id','revision','decision','confirmation']),
- tool('ima_list_directories','读取已登记目录树及真实ID；优先复用已有目录，不按名称猜ID。',{primary_category:string},[],true),
+ tool('ima_folder_policy','读取目录自动化授权；仅在用户明确授权时设置enabled与真实授权原文。只授权扫描、选择已有目录及按需创建子目录，不授权删除或重排旧内容。',{enabled:{type:'boolean'},confirmation:{type:'string',minLength:1,maxLength:4000}},[]),
+ tool('ima_folder_plan','查询已有目录并提出本批带编号完整路径；只保存提案，不创建远端目录。修改方案后重新校验；有有效持续授权时无需逐次询问。',{primary_category:string,paths:{type:'array',minItems:1,maxItems:100,items:{type:'object',properties:{topics:{type:'array',minItems:1,items:{type:'string',minLength:1,maxLength:80}},purpose:string,card_ids:{type:'array',items:string}},required:['topics','purpose'],additionalProperties:false}},plan_id:string,expected_revision:{type:'integer',minimum:1}},['primary_category','paths']),
+ tool('ima_folder_apply','按具体确认或已登记的standing持续授权创建、逐层读回并登记；先plan再apply，未知沿原提案reconcile。',{plan_id:string,revision:{type:'integer',minimum:1},decision:{type:'string',enum:['confirm','decline']},confirmation:{type:'string',minLength:1,maxLength:4000},authorization_mode:{type:'string',enum:['explicit','standing']},reconcile:{type:'boolean'}},['plan_id','revision','decision','confirmation']),
+ tool('ima_list_directories','读取已登记目录树及真实ID；优先复用已有目录，不按名称猜ID。',{primary_category:string,refresh:{type:'boolean'},for_request_id:string},[],true),
 ];
 const topicOf=name=>String(name).replace(/^\d+[_\s.-]+/u,'').normalize('NFKC').trim();
 const same=(a,b)=>topicOf(a).toLocaleLowerCase()===topicOf(b).toLocaleLowerCase();
 const safeTopic=value=>{const t=requiredText(value,'directory_topic',80).trim();if(t!==value||!t||t==='.'||t==='..'||/[\\/:*?"<>|\x00-\x1f\x7f]/u.test(t)||/^\d+[_\s.-]/u.test(t))fail('directory_topic_requires_plain_safe_name');return t;};
-async function rows(ctx,collection){const out=[];let cursor='',seen=new Set();do{const p=await ctx.store.list(collection,{limit:100,cursor});out.push(...p.items.map(x=>x.value));if(!p.has_more)break;if(!p.next_cursor||seen.has(p.next_cursor))fail('directory_pagination_incomplete','unavailable');seen.add(p.next_cursor);cursor=p.next_cursor;}while(true);return out;}
+async function rows(ctx,collection){
+ const out=[];
+ for await(const {value} of listDocuments(ctx.store,collection,{error:'directory_pagination_incomplete'}))out.push(value);
+ return out;
+}
 function root(b,category){if(!Object.hasOwn(b.categories,category))fail('primary_category_not_registered');const r=b.categories[category];return {directory_id:r.folder_id,folder_id:r.folder_id,kb_id:b.kb_id,primary_category:category,parent_folder_id:null,name:r.folder_name,topic:topicOf(r.folder_name),depth:1,path:[{directory_id:r.folder_id,name:r.folder_name}],status:'ready'};}
 export async function resolveDirectory(ctx,category,directory_id){
  const {b}=await settings(ctx);const top=root(b,category);if(!directory_id||directory_id===top.directory_id)return top;
@@ -80,6 +86,8 @@ export async function authorizeFolderCreate(ctx,q){
  return null;
 }
 async function apply(q,ctx){
+ if(q.authorization_mode==='standing'){const {b}=await settings(ctx),grant=await ctx.store.get('settings','directory_policy');if(!grant?.enabled||grant.kb_id!==b.kb_id||grant.account_sha256!==b.account_sha256||q.confirmation!==grant.confirmation)fail('directory_standing_authorization_required','blocked');}
+
  requiredText(q.plan_id,'directory_plan_id',200);if(!Number.isInteger(q.revision)||!['confirm','decline'].includes(q.decision))fail('directory_decision_or_revision_required');requiredText(q.confirmation,'explicit_user_confirmation_required',4000);
  const {p,b}=await settings(ctx);if(p.policy_version!=='1.1.0')return {status:'blocked',message:'directory_policy_upgrade_required'};
  return withShortLease(ctx,'governance:directory-plans:'+b.kb_id,async ctx=>{
@@ -88,8 +96,8 @@ async function apply(q,ctx){
   if(value.status==='applied')return {status:'succeeded',plan:value,replayed:true};
   if(value.status==='declined'){if(q.decision!=='decline')fail('directory_plan_already_declined','conflict');return {status:'succeeded',plan:value,replayed:true};}
   if(q.decision==='confirm'&&value.status==='needs_revision')return {status:'conflict',message:'directory_plan_revision_required',plan:value};
-  if(q.decision==='decline'){if(!['proposed','needs_revision','applying'].includes(value.status)||!await allUndispatched(ctx,value))fail('directory_creation_already_started','conflict');value={...value,status:'declined',confirmation:{text:q.confirmation,source:'host_recorded_user_reply',revision:q.revision,at:now()},fallback:'use_suitable_existing_directory'};await ctx.store.put('directory_plans',value.plan_id,value);return {status:'succeeded',plan:value};}
-  if(value.status==='proposed'){value={...value,status:'applying',confirmation:{text:q.confirmation,source:'host_recorded_user_reply',revision:q.revision,at:now()}};await ctx.store.put('directory_plans',value.plan_id,value);}
+  if(q.decision==='decline'){if(!['proposed','needs_revision','applying'].includes(value.status)||!await allUndispatched(ctx,value))fail('directory_creation_already_started','conflict');value={...value,status:'declined',confirmation:{text:q.confirmation,source:q.authorization_mode==='standing'?'standing_user_authorization':'host_recorded_user_reply',revision:q.revision,at:now()},fallback:'use_suitable_existing_directory'};await ctx.store.put('directory_plans',value.plan_id,value);return {status:'succeeded',plan:value};}
+  if(value.status==='proposed'){value={...value,status:'applying',confirmation:{text:q.confirmation,source:q.authorization_mode==='standing'?'standing_user_authorization':'host_recorded_user_reply',revision:q.revision,at:now()}};await ctx.store.put('directory_plans',value.plan_id,value);}
   for(const node of value.nodes){
    if(node.state==='ready')continue;
    const parent=node.parent_ref.startsWith('proposed:')?value.nodes.find(n=>n.node_id===node.parent_ref.slice(9)):null;
@@ -113,6 +121,8 @@ async function apply(q,ctx){
  });
 }
 export async function directoryAction(action,q,ctx){try{
+ if(action==='policy'){const {b}=await settings(ctx);if(q.enabled===undefined)return {status:'succeeded',policy:await ctx.store.get('settings','directory_policy')||{enabled:false}};if(typeof q.enabled!=='boolean')fail('directory_enabled_boolean_required');requiredText(q.confirmation,'real_user_authorization_required',4000);const policy={enabled:q.enabled,confirmation:q.confirmation,kb_id:b.kb_id,account_sha256:b.account_sha256,updated_at:now()};await ctx.store.put('settings','directory_policy',policy);return {status:'succeeded',policy};}
+ if(action==='list'&&q.refresh===true)return await scanDirectories(ctx,q.primary_category,q.for_request_id);
  if(action==='plan')return await plan(q,ctx);if(action==='apply')return await apply(q,ctx);
  if(action==='list'){const {b}=await settings(ctx);const categories=q.primary_category?[q.primary_category]:Object.keys(b.categories);const result=categories.map(c=>root(b,c));for(const r of await rows(ctx,'directories'))if(categories.includes(r.primary_category)&&r.kb_id===b.kb_id)result.push(await resolveDirectory(ctx,r.primary_category,r.directory_id));return {status:'succeeded',directories:result};}
  return {status:'unsupported',message:'unknown_directory_action'};

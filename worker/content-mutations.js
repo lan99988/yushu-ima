@@ -1,4 +1,4 @@
-import {sha256,stable,withServiceControls} from './storage.js';
+import {cursorAfter,sha256,stable,withServiceControls} from './storage.js';
 import {nativeWorkspaceEnvironment,readNativeFolder} from './moves.js';
 import {nativeContentRead,nativeDeleteKnowledge,isolatedContentInspection,readTextOriginal as original} from './native-content.js';
 import {collectionRows,withMovePublicationLease,resolveCurrentContent} from './move-index.js';
@@ -194,18 +194,22 @@ async function synchronizeDeletion(ctx,e,op,budget){
   op.deletion_projection=current;
  }
  await ctx.store.put('media_content_states',projectionKey(e.b.kb_id,op.snapshot.media_id),current);
- op.index_sync||={collection_index:0,cursor:'',offset:0,rows_checked:0,complete:false};const sync=op.index_sync;let checked=0;
+ op.index_sync||={collection_index:0,cursor:'',rows_checked:0,complete:false};const sync=op.index_sync;let checked=0;
+ // A legacy offset referred to a page that could change between invocations.
+ // Recheck that page from its saved cursor and checkpoint absolute keys from here on.
+ delete sync.offset;
  while(sync.collection_index<2){
   if(checked>=16||Date.now()>=budget.until){await checkpoint(ctx,op,'index_synchronization');return null;}
-  const collection=['governance_index','cards'][sync.collection_index],page=await ctx.store.list(collection,{limit:16,cursor:sync.cursor});
-  for(let i=sync.offset;i<page.items.length;i++){
+  const collection=['governance_index','cards'][sync.collection_index],cursor=sync.cursor;
+  const page=await ctx.store.list(collection,{limit:16,cursor});
+  for(const {key,value} of page.items){
    if(checked>=16||Date.now()>=budget.until){await checkpoint(ctx,op,'index_synchronization');return null;}
-   const {key,value}=page.items[i],resolved=value.media_id?await resolveCurrentContent(ctx,e.b.kb_id,value.media_id):null;
+   const resolved=value.media_id?await resolveCurrentContent(ctx,e.b.kb_id,value.media_id):null;
    if(value.media_id===op.snapshot.media_id||resolved?.media_id===op.snapshot.media_id){const state=resolved||current,next={...value,current_content:state};need(await ctx.store.compareAndSwap(collection,key,value,next),'ima_content_index_sync_conflict','verification_pending');}
-   sync.offset=i+1;sync.rows_checked++;checked++;await checkpoint(ctx,op,'index_synchronization');
+   sync.cursor=cursorAfter(key);sync.rows_checked++;checked++;
   }
-  if(page.has_more){need(page.next_cursor&&page.next_cursor!==sync.cursor,'ima_content_index_pagination_incomplete','verification_pending');sync.cursor=page.next_cursor;sync.offset=0;}
-  else {sync.collection_index++;sync.cursor='';sync.offset=0;}
+  if(page.has_more)need(page.next_cursor&&page.next_cursor===sync.cursor&&sync.cursor!==cursor,'ima_content_index_pagination_incomplete','verification_pending');
+  else {sync.collection_index++;sync.cursor='';}
   await checkpoint(ctx,op,'index_synchronization');
  }
  sync.complete=true;await checkpoint(ctx,op,'replacement_verification');return current;

@@ -1,9 +1,11 @@
-import {sha256,stable,withShortLease} from './storage.js';
-import {settings,governance,normalize} from './governance.js';
+import {selectedDirectory} from './directory-routing.js';
+import {listDocuments,sha256,stable,withShortLease} from './storage.js';
+import {settings,governance,normalize,renderEntry} from './governance.js';
 import {readTextOriginal} from './native-content.js';
 import {contentAction,nativeDeleteLockBinding} from './content-mutations.js';
 import {collectionRows,withMovePublicationLease,resolveCurrentContent} from './move-index.js';
 import {scopedStore} from './admin.js';
+import {objectLifecycle} from './knowledge-lifecycle.js';
 
 const need=(ok,message,status='blocked')=>{if(!ok)throw Object.assign(Error(message),{status});};
 const unique=xs=>[...new Map(xs.map(x=>[stable(x),x])).values()];
@@ -73,6 +75,8 @@ async function preview(q,ctx,api,hash){
   const o=s.object_key?rows.find(x=>x.object_key===s.object_key):rows.find(x=>x.media_id===s.media_id&&!x.merged_into);
   need(o&&!o.merged_into,'consolidation_unregistered_native_source_not_supported');need(!o.pending_request&&!o.consolidation_request,'knowledge_object_update_pending','conflict');
   need(o.media_id===s.media_id&&(!s.entry_id||s.entry_id===o.entry_id)&&(s.revision===undefined||s.revision===o.revision),'consolidation_source_identity_mismatch','conflict');
+  const lifecycle=await objectLifecycle(ctx,o,(await settings(ctx)).b);
+  if(lifecycle.recovery)throw Object.assign(Error('knowledge_object_deleted_use_ingest_recovery'),{status:'blocked',details:{recovery:lifecycle.recovery}});
   const indexed=await governance('entry.get',{entry_id:o.entry_id,include_content:true},ctx);
   need(indexed.status==='succeeded'&&indexed.entry.media_id===s.media_id&&(indexed.entry.current_location?.folder_id||indexed.entry.folder_id)===s.folder_id,'consolidation_source_index_mismatch','conflict');
   need((indexed.entry.current_content?.sha256||indexed.entry.content_sha256)===s.sha256,'consolidation_governed_source_hash_mismatch','conflict');
@@ -81,8 +85,14 @@ async function preview(q,ctx,api,hash){
  const target=objects.find(x=>x.object_key===q.object.key);need(target,'consolidation_current_target_source_required','conflict');need(q.expected_version===target.revision,'stale_knowledge_object_version','conflict');
  // A canonical concept wins, otherwise the oldest registered object. Date ties
  // use immutable UUIDs rather than caller-controlled source ordering.
- const operations=(await collectionRows(ctx,'knowledge_operations')).map(x=>x.value);
- const oldest=o=>o.created_at||operations.filter(x=>x.object?.entry_id===o.entry_id&&x.created_at).map(x=>x.created_at).sort()[0]||o.created_date;
+ const legacyIds=new Set(objects.filter(o=>!o.created_at).map(o=>o.entry_id)),createdByEntry=new Map();
+ if(legacyIds.size)for await(const {value} of listDocuments(ctx.store,'knowledge_operations')){
+  const id=value.object?.entry_id;
+  if(!legacyIds.has(id)||!value.created_at)continue;
+  const date=String(value.created_at),prior=createdByEntry.get(id);
+  if(!prior||date<prior)createdByEntry.set(id,date);
+ }
+ const oldest=o=>o.created_at||createdByEntry.get(o.entry_id)||o.created_date;
  const sorted=[...objects].sort((a,b)=>(a.type==='concept'?0:1)-(b.type==='concept'?0:1)||String(oldest(a)).localeCompare(String(oldest(b)))||a.entry_id.localeCompare(b.entry_id));
  const master=sorted[0],typeChanged=master.type!==q.object.type;
  need(!typeChanged||(master.type==='question'&&q.object.type==='concept'),'knowledge_object_type_changed','conflict');
@@ -91,17 +101,17 @@ async function preview(q,ctx,api,hash){
  need(new Set(merged.images.map(x=>x.image_id)).size===merged.images.length,'consolidation_image_identity_collision');
  const keys=new Set(objects.map(x=>x.object_key)),graph=graphPlan(rows,keys,master.object_key,q,merged),masterGraph=graph.find(x=>x.object_key===master.object_key);
  const child={...clean(q),action:'ingest',request_id:'kc_'+await sha256((ctx.workspace||'formal')+':'+q.request_id),object:{...q.object,key:master.object_key,parent_key:masterGraph.parent_key||undefined,relations:masterGraph.relations},expected_version:master.revision,major_change:requires_confirmation,confirmation:requires_confirmation?'归并父事务具体确认绑定后执行':undefined};delete child.merge_sources;
- const candidate=await api.prepare(child,ctx,{old:merged});
+ const candidate=await api.prepare(child,ctx,{old:merged,scan_request_id:q.request_id});
  need(candidate.object.aliases.length<=20&&candidate.object.tags.length<=20,'consolidation_metadata_limit');
  const {p,b}=await settings(ctx);
- const normalized=normalize(candidate.entry,p),{body}=normalized;
- // 元数据只留在治理索引与服务端；正文仅标题和内容，读者在 ima 里不看到内部 JSON。
- const rendered='# '+normalized.title+'\n\n'+body;
+ const {directory_id,...articleEntry}=candidate.entry;
+ const rendered=renderEntry(normalize(articleEntry,p),candidate.presentation_profile);
  need(new TextEncoder().encode(rendered).length<=1048576,'consolidation_rendered_text_exceeds_native_deletion_limit');
  const op={request_id:q.request_id,hash,status:'preview',phase:'preview',master_key:master.object_key,sources,objects,requires_confirmation,child,candidate:{...candidate,bytes:Array.from(candidate.bytes),imageWrites:(candidate.imageWrites||[]).map(x=>({...x,bytes:Array.from(x.bytes)}))},graph,graph_before:rows,settings_hash:await sha256(stable({p,b})),deletions:[],created_at:new Date().toISOString()};
  op.preview_hash=await sha256(stable({...op,created_at:undefined}));await persist(ctx,op);return view(op);
 }
 async function validateSnapshot(ctx,op){
+ if(op.child.directory_scan_id)await selectedDirectory(op.child,ctx,op.request_id);
  const {p,b}=await settings(ctx);need(await sha256(stable({p,b}))===op.settings_hash,'consolidation_settings_changed','conflict');
  const rows=(await collectionRows(ctx,'knowledge_objects')).map(x=>x.value);need(stable(rows)===stable(op.graph_before),'consolidation_preview_stale','conflict');
  for(const s of op.sources)await readSource(ctx,s);
@@ -209,5 +219,5 @@ export async function consolidate(q,ctx,api){
    ctx={...ctx,consolidationDeadline:Date.now()+60000};
    try{return await run(q,ctx,op,api);}catch(e){if(!['preview','succeeded'].includes(op.status)){op.status=e.status||'verification_pending';op.message=e.status?e.message:'consolidation_storage_or_transport_pending';await persist(ctx,op);}throw e;}
   }));
- }catch(e){return {status:e.status||'verification_pending',request_id:q.request_id,message:e.status?e.message:'consolidation_storage_or_transport_pending',supported_source_types:['registered_knowledge_object']};}
+ }catch(e){return {status:e.status||'verification_pending',request_id:q.request_id,message:e.status?e.message:'consolidation_storage_or_transport_pending',supported_source_types:['registered_knowledge_object'],...(e.status&&e.details?e.details:{})};}
 }

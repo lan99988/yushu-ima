@@ -18,7 +18,8 @@
  * SOFTWARE.
  * No Python, filesystem, ledger or locking. Parent persists/merges onStage.
  */
-import {scan, measured, MAX_BYTES, Sha256} from './ima-bytes.js';
+import {scan, measured, MAX_BYTES, readJson} from './ima-bytes.js';
+import {IMA_ROUTES} from './ima-actions.js';
 const enc=new TextEncoder(), PREFIX='【已删除】', MiB=1024*1024;
 const compact=s=>s.replace(/\s/gu,'');
 const plain=s=>compact(s.replace(/^#{1,6}\s+/gm,''));
@@ -30,15 +31,7 @@ const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const arr=(v,k)=>{if(!Array.isArray(v[k]))throw new Fault('invalid_response_'+k);return v[k];};
 const check=(truth,msg,status='unavailable')=>{if(!truth)throw new Fault(msg,status);};
 const id=(v,k)=>{check(typeof v[k]==='string'&&v[k].length>0,'missing_'+k);return v[k];};
-const READ_NOTES=new Set(['list','search','get','list_notebooks','notebook.list']);
-const WRITE_NOTES=new Set(['create','append','rename','delete','restore']);
-const READ_KB=new Set(['kb.list','kb.addable','kb.get','folder.list','knowledge.search','media.info','media.read']);
-const WRITE_KB=new Set(['kb.create','folder.create','text.create','file.upload','url.import','note.associate','media.export']);
-// Frozen arrays avoid exporting mutable Sets into the parent's route registry.
-export const IMA_ROUTES=Object.freeze({
- notes:Object.freeze({read:Object.freeze([...READ_NOTES]),write:Object.freeze([...WRITE_NOTES])}),
- kb:Object.freeze({read:Object.freeze([...READ_KB]),write:Object.freeze([...WRITE_KB])}),
-});
+export {IMA_ROUTES};
 export const IMA_READ_ACTIONS=Object.freeze({notes:IMA_ROUTES.notes.read,kb:IMA_ROUTES.kb.read});
 export const IMA_WRITE_ACTIONS=Object.freeze({notes:IMA_ROUTES.notes.write,kb:IMA_ROUTES.kb.write});
 // Workers require length metadata for streamed fetch/R2 bodies. Node mock tests
@@ -124,7 +117,7 @@ class Transport {
   if(write){check(!this.q.reconcile,'reconcile_write_forbidden');await this.stage(path,'before');this.dispatched=true;}
   check(this.env.IMA_OPENAPI_CLIENTID&&this.env.IMA_OPENAPI_APIKEY,'missing_credentials');
   const r=await this.request('https://ima.qq.com/openapi/'+ns+'/v1/'+path,{method:'POST',headers:{'content-type':'application/json; charset=utf-8','ima-openapi-clientid':this.env.IMA_OPENAPI_CLIENTID,'ima-openapi-apikey':this.env.IMA_OPENAPI_APIKEY,'ima-openapi-ctx':'skill_version=1.1.10'},body:JSON.stringify(body)});
-  let payload;try{const b=await scan(r.body,{limit:16*MiB,collect:true});payload=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(b.bytes));}catch{throw new Fault('invalid_response');}
+  let payload;try{payload=await readJson(r.body,16*MiB);}catch{throw new Fault('invalid_response');}
   check(object(payload)&&payload.code===0&&object(payload.data),'provider_error');return payload.data;
  }
  note(path,body,write=false){return this.api('note',path,body,write);}
@@ -141,7 +134,9 @@ class Transport {
    return {items,has_more:d.is_end!==true,next_cursor:d.is_end===true?null:d.next_cursor||null,next_version:d.next_version,...(d.is_end!==true&&!d.next_cursor?{warning:'pagination_unverified'}:{})};
   }else{
    check(q.cursor===undefined||typeof q.cursor==='string','cursor_must_be_string','invalid_input');
-   d=await this.note('list_note',{folder_id:q.folder_id||'',sort_type:0,cursor:q.cursor||'',limit});items=arr(d,'note_book_list');next.next_cursor=d.is_end===true?null:d.next_cursor||null;
+   const sortType = q.sort_type ?? 0;
+   check(Number.isInteger(sortType)&&sortType>=0&&sortType<=3,'sort_type_must_be_integer_0_to_3','invalid_input');
+   d=await this.note('list_note',{folder_id:q.folder_id||'',sort_type:sortType,cursor:q.cursor||'',limit});items=arr(d,'note_book_list');next.next_cursor=d.is_end===true?null:d.next_cursor||null;
    if(d.is_end!==true&&!next.next_cursor)next.warning='pagination_unverified: provider has not returned a continuation cursor';
   }
   const clean=items.map(x=>{check(object(x)&&typeof x.note_id==='string'&&typeof x.title==='string','invalid_note_metadata');return Object.fromEntries(['note_id','title','summary','create_time','modify_time'].filter(k=>k in x).map(k=>[k,x[k]]));});
@@ -171,7 +166,11 @@ class Transport {
   }throw new Fault('pagination_limit_reached');
  }
  async kbGet(kbId){const d=await this.wiki('get_knowledge_base',{ids:[kbId]});check(object(d.infos)&&object(d.infos[kbId]),'knowledge_base_not_found');return d.infos[kbId];}
- async browse(kbId,folderId){const items=await this.pages('get_knowledge_list',{knowledge_base_id:kbId,limit:50,...(folderId?{folder_id:folderId}:{})},'knowledge_list');return items.map(x=>{const mid=x.media_id||x.folder_id;return {...x,media_id:mid,title:x.title||x.name,kind:x.folder_id||mid?.startsWith('folder_')?'folder':'file'};});}
+ async browse(kbId,folderId,{limit=50,cursor=''}={}){
+  check(Number.isInteger(limit)&&limit>=1&&limit<=50,'limit_must_be_integer_1_to_50','invalid_input');
+  const items=await this.pages('get_knowledge_list',{knowledge_base_id:kbId,limit,...(folderId?{folder_id:folderId}:{})},'knowledge_list',cursor);
+  return items.map(x=>{const mid=x.media_id||x.folder_id;return {...x,media_id:mid,title:x.title||x.name,kind:x.folder_id||mid?.startsWith('folder_')?'folder':'file'};});
+ }
  async info(mediaId){const d=await this.wiki('get_media_info',{media_id:mediaId});check(Number.isInteger(d.media_type),'invalid_media_type');
   if(d.media_type===11){check(!d.url_info&&object(d.notebook_ext_info),'conflicting_media_metadata');return {media_id:mediaId,media_type:11,source_kind:'note',note_id:id(d.notebook_ext_info,'notebook_id')};}
   check(!d.notebook_ext_info,'conflicting_media_metadata');if(!d.url_info)return {media_id:mediaId,media_type:d.media_type,source_kind:'unavailable'};
@@ -209,14 +208,13 @@ class Transport {
   const key='ima-original/'+await digest((this.q.request_id||crypto.randomUUID())+':'+this.q.media_id);
   this.resource.blob_id=key;await this.stage('blob_put','before');this.dispatched=true;
   // Transform performs a bounded streaming digest without tee() buffering the file.
-  const reader=buffered?new Blob([buffered.bytes]).stream().getReader():response.body.getReader();let count=0;const h=new Sha256();let done=false;
-  const stream=new ReadableStream({async pull(c){try{const r=await reader.read();if(r.done){if(length!==null&&count!==Number(length))throw Error('size_mismatch');done=true;c.close();return;}count+=r.value.length;if(count>MAX_BYTES)throw Error('media_size_limit');h.update(r.value);c.enqueue(r.value);}catch(e){await reader.cancel().catch(()=>{});c.error(e);}},cancel(r){return reader.cancel(r);}});
-  const transfer=lengthBody(stream,Number(length));
-  try{await this.ctx.blobs.put(key,transfer.body,{contentType});await transfer.finished;check(done,'blob_put_incomplete');}catch{await transfer.abort();await reader.cancel().catch(()=>{});throw new Fault('blob_put_failed');}
-  this.receipt.output_sha256=h.hex();this.receipt.output_size=count;this.receipt.content_type=contentType;
+  const checked=measured(buffered?new Blob([buffered.bytes]).stream():response.body,{size:Number(length)});
+  const transfer=lengthBody(checked.stream,Number(length));
+  try{await this.ctx.blobs.put(key,transfer.body,{contentType});await transfer.finished;check(checked.done,'blob_put_incomplete');}catch{await transfer.abort();throw new Fault('blob_put_failed');}
+  this.receipt.output_sha256=checked.sha256;this.receipt.output_size=checked.size;this.receipt.content_type=contentType;
   await this.stage('blob_put','recorded');
   await this.verifyBlob();
-  return {blob_id:key,sha256:this.receipt.output_sha256,size:count,content_type:contentType,private:true};
+  return {blob_id:key,sha256:checked.sha256,size:checked.size,content_type:contentType,private:true};
  }
  async verifyBlob(){
   check(this.resource.blob_id&&this.receipt.output_sha256&&this.ctx.blobs?.get,'blob_receipt_missing');
@@ -225,9 +223,13 @@ class Transport {
  async read(){const q=this.q,a=q.action;
   if(this.domain==='notes')return this.result('succeeded',a==='get'?await this.getNote(need(q,'note_id'),q.title_hint):await this.notesPage(q));
   let data;
-  if(a==='kb.list'||a==='kb.addable')data={knowledge_bases:await this.pages(a==='kb.list'?'search_knowledge_base':'get_addable_knowledge_base_list',a==='kb.list'?{query:q.query||'',limit:20}:{limit:50},a==='kb.list'?'info_list':'addable_knowledge_base_list'),has_more:false};
+  if(a==='kb.list'||a==='kb.addable'){
+   const search=a==='kb.list',max=search?20:50,limit=q.limit??max;
+   check(Number.isInteger(limit)&&limit>=1&&limit<=max,`limit_must_be_integer_1_to_${max}`,'invalid_input');
+   data={knowledge_bases:await this.pages(search?'search_knowledge_base':'get_addable_knowledge_base_list',search?{query:q.query||'',limit}:{limit},search?'info_list':'addable_knowledge_base_list',q.cursor??''),has_more:false};
+  }
   else if(a==='kb.get')data={knowledge_base:await this.kbGet(need(q,'kb_id'))};
-  else if(a==='folder.list')data={items:await this.browse(need(q,'kb_id'),q.folder_id),has_more:false};
+  else if(a==='folder.list')data={items:await this.browse(need(q,'kb_id'),q.folder_id,q),has_more:false};
   else if(a==='knowledge.search')data={items:await this.pages('search_knowledge',{knowledge_base_id:need(q,'kb_id'),query:need(q,'query')},'info_list',q.cursor??''),has_more:false};
   else if(a==='media.info'){const {access,...safe}=await this.info(need(q,'media_id'));data=safe;}
   else data=await this.download(need(q,'media_id'));
@@ -299,7 +301,7 @@ class Transport {
  async upload(file){
   const q=this.q,{spec,get}=file;
   const repeated=await this.wiki('check_repeated_names',{knowledge_base_id:q.kb_id,params:[{name:spec.name,media_type:spec.type}],...(q.folder_id?{folder_id:q.folder_id}:{})});
-  const results=arr(repeated,'results');check(results.length===1&&results[0].name===spec.name&&typeof results[0].is_repeated==='boolean','repeated_name_mismatch');check(!results[0].is_repeated,'same_name_file_exists','conflict');
+  const results=arr(repeated,'results');check(results.length===1&&results[0].name===spec.name&&typeof results[0].is_repeated==='boolean','repeated_name_mismatch');check(!results[0].is_repeated||q.action==='text.create'&&await this.ctx.authorizeSameNameReplacement?.(q)===true,'same_name_file_exists','conflict');
   const d=await this.wiki('create_media',{knowledge_base_id:q.kb_id,file_name:spec.name,file_size:spec.size,content_type:spec.contentType,file_ext:spec.ext},true);
   const mid=id(d,'media_id');this.resource.media_ids=[mid];this.receipt.orphaned_media=true;await this.stage('create_media','recorded');
   const c=d.cos_credential;check(object(c),'invalid_cos_credential');
@@ -365,15 +367,15 @@ class Transport {
  async run(){
   const q=this.q;check(object(q),'request_must_be_object','invalid_input');check(['notes','kb'].includes(this.domain),'unsupported_domain','unsupported');
   for(const k of ['execute','reconcile','include_deleted'])if(k in q)check(typeof q[k]==='boolean',k+'_must_be_boolean','invalid_input');
-  const reads=this.domain==='notes'?READ_NOTES:READ_KB,writes=this.domain==='notes'?WRITE_NOTES:WRITE_KB;
-  check(reads.has(q.action)||writes.has(q.action),'unsupported_action','unsupported');
+  const routes=IMA_ROUTES[this.domain],read=routes.read.includes(q.action);
+  check(read||routes.write.includes(q.action),'unsupported_action','unsupported');
   if(q.reconcile){
    // Never derive resource IDs from q. A failed/partial stage may have no ID.
    const r=this.resource;const hasId=this.domain==='notes'?r.note_id:q.action==='kb.create'?r.kb_id:q.action==='folder.create'?r.folder_id:q.action==='media.export'?r.blob_id:r.media_ids?.length;
    if(!hasId)return this.result('unknown',undefined,'no_recorded_resource_id');return this.verify();
   }
   this.validate();
-  if(reads.has(q.action))return this.read();
+  if(read)return this.read();
   need(q,'request_id');check(q.request_id.length<=200,'request_id_too_long','invalid_input');
   if(this.domain==='notes'&&['create','append'].includes(q.action)){need(q,'content');check(enc.encode(q.content).length<=10*MiB,'content_limit_10MiB','invalid_input');}
   // A stage already persisted by a prior invocation is never dispatched again.
@@ -391,7 +393,7 @@ class Transport {
   if(this.domain==='notes'){
    if(a==='search'&&'search_type' in q)check(q.search_type===0||q.search_type===1,'search_type_must_be_0_or_1','invalid_input');
    if(!['create','list','search','list_notebooks','notebook.list'].includes(a))need(q,'note_id');
-   if(WRITE_NOTES.has(a)&&a!=='create')check(typeof q.expected_title==='string','expected_title_required','invalid_input');
+   if(IMA_ROUTES.notes.write.includes(a)&&a!=='create')check(typeof q.expected_title==='string','expected_title_required','invalid_input');
    if(a==='rename')check(need(q,'title').length<=500&&!q.title.startsWith(PREFIX),'invalid_target_title','invalid_input');
    if(q.folder_id==='0')throw new Fault('invalid_folder_id','invalid_input');
   }else{

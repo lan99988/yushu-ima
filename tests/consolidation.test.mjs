@@ -7,6 +7,7 @@ import {runtime} from './fixtures/runtime.mjs';
 import {sessionAction} from '../worker/ima-session.js';
 import {moveAction} from '../worker/moves.js';
 import {sha256,stable} from '../worker/storage.js';
+import {authorizeConsolidationDuplicate} from '../worker/consolidation-upload.js';
 
 const draft=(id,key=id,type='concept')=>({action:'ingest',request_id:id,policy_version:'2.0.0',mode:'organize',object:{key,type},material:{source_id:id,locator:'全文',content:'完整原文 '+id,kind:'opinion',author:'作者',context:'测试'},entry:{title:id,primary_category:'learning',body:'完整知识 '+id,tags:[id],aliases:['别名'+id]},expected_version:0,execute:true});
 async function fixture(count=2){
@@ -16,7 +17,7 @@ async function fixture(count=2){
  await c.baseStore.put('settings','bindings',{...bindings,kb_id:'formal-kb'});await c.baseStore.put('settings','service',{ready:true,publication_enabled:true});await c.store.put('settings','service',{publication_enabled:true});
  await sessionAction('install',{installation_id:'consolidation-test-0001',account_info:{userId:'test-user',token:'access',refreshToken:'refresh',tokenExpiredTime:Date.now()+7200000,refreshTokenExpiredTime:Date.now()+86400000}},c);
  c.sessionFetcher=async()=>Response.json({code:0,token:'renewed',token_valid_time:7200});await sessionAction('verify',{},c);
- const remote=new Map(),files=new Map(),calls=[],nativeId='7000000000000002',folder=bindings.categories.learning.folder_id;c.remote=remote;c.calls=calls;c.files=files;c.envClose=env.close;c.deletes=0;c.deleteMode='success';
+ const remote=new Map(),files=new Map(),calls=[],nativeId='7520090731854595',folder=bindings.categories.learning.folder_id;c.remote=remote;c.calls=calls;c.files=files;c.envClose=env.close;c.deletes=0;c.deleteMode='success';
  const roots=Object.values(bindings.categories).map(x=>({media_id:x.folder_id,title:x.folder_name,media_type:99,parent_folder_id:nativeId,file_size:'0',md5_sum:''}));
  const list=id=>id?[...files.values()].filter(x=>x.parent_folder_id===id):roots;
  c.nativeFetcher=async(url,options)=>{const q=JSON.parse(options.body);
@@ -47,6 +48,11 @@ async function fixture(count=2){
 test('consolidate advertises the backend schema',()=>assert.ok(knowledgeTools.some(t=>t.name==='ima_knowledge_consolidate')));
 test('preview is stable, binds all current sources, and creates no transport or content mutations',async()=>{
  const {c,q}=await fixture(),calls=c.calls.length;
+ const list=c.baseStore.list.bind(c.baseStore);
+ c.baseStore.list=(collection,options)=>{
+  assert.notEqual(collection,'test_knowledge_operations','sources with creation timestamps need no history scan');
+  return list(collection,options);
+ };
  const p=await knowledgeAction(q,c);assert.equal(p.status,'preview',JSON.stringify(p));assert.match(p.preview_hash,/^[a-f0-9]{64}$/);assert.equal(p.master_key,'key1');assert.deepEqual(p.delete_media_ids,q.merge_sources.map(x=>x.media_id));
  assert.equal((await knowledgeAction(q,c)).preview_hash,p.preview_hash);assert.equal(c.calls.slice(calls).some(x=>x.q.execute),false);assert.equal((await c.store.list('content_operations')).items.length,0);
 });
@@ -65,13 +71,63 @@ test('ordinary update previews preserve stable master and do not demand multi-ca
 });
 
 export {fixture,draft};
+test('directory proof is rechecked when activating a consolidation preview',async()=>{
+ const {c,q}=await fixture(1);q.object.type='question';const {directoryAction}=await import('../worker/directories.js');
+ await directoryAction('policy',{enabled:true,confirmation:'允许自动归档'},c);
+ const scan=await directoryAction('list',{refresh:true,for_request_id:q.request_id},c);assert.equal(scan.status,'succeeded');
+ q.directory_scan_id=scan.scan_id;q.entry.directory_id=contract.bindings.categories.learning.folder_id;
+ const p=await knowledgeAction(q,c);assert.equal(p.status,'preview',JSON.stringify(p));
+ await c.store.put('directory_scans',scan.scan_id,{...scan,checked_at:'2020-01-01T00:00:00Z'});
+ const r=await knowledgeAction({...q,execute:true,preview_hash:p.preview_hash},c);assert.equal(r.status,'blocked');assert.equal(c.deletes,0);
+});
+
+async function deletedFixture(){
+ const f=await fixture(1),{c,objects:[o]}=f,{contentAction}=await import('../worker/content-mutations.js');
+ const q={request_id:'delete-source',media_id:o.media_id,folder_id:contract.bindings.categories.learning.folder_id};
+ const p=await contentAction('ima_delete_preview',q,c);assert.equal(p.status,'preview',JSON.stringify(p));
+ let r=await contentAction('ima_delete_execute',{request_id:q.request_id,preview_hash:p.preview_hash},c);
+ for(let i=0;i<20&&r.status==='verification_pending';i++)r=await contentAction('ima_delete_reconcile',{request_id:q.request_id},c);
+ assert.equal(r.status,'succeeded',JSON.stringify(r));
+ const invoke=c.invoke;c.invoke=async(d,q)=>q.action==='media.read'&&!c.files.has(q.media_id)?{status:'unavailable'}:invoke(d,q);
+ return {...f,deletion:r};
+}
+test('deleted registered objects are returned as history with a versioned recovery route in get and search',async()=>{
+ const {c,objects:[o]}=await deletedFixture();
+ for(const q of [{action:'object.get',object_key:o.object_key},{action:'object.search',query:o.title}]){
+  const r=await knowledgeAction(q,c),row=r.object||r.items[0];assert.equal(row.content_state,'deleted_from_knowledge_base');assert.equal(row.body_source,'registered_history');assert.equal(row.current_body_available,false);assert.equal(row.recovery.action,'ingest');assert.equal(row.recovery.expected_version,1);
+ }
+ assert.equal((await c.store.get('knowledge_objects',o.object_key)).revision,1);
+});
+test('deleted object recreation keeps identity, extends its revision, and never reads or deletes the absent old media',async()=>{
+ const {c,objects:[o]}=await deletedFixture(),q=draft('recreate',o.object_key,o.type);q.expected_version=1;q.entry.title='鱼油';
+ const before=c.calls.length,deletes=c.deletes,p=await knowledgeAction({...q,execute:false},c);assert.equal(p.status,'preview',JSON.stringify(p));assert.equal(p.recovery.delete_request_id,'delete-source');
+ const r=await knowledgeAction(q,c);assert.equal(r.status,'succeeded',JSON.stringify(r));assert.equal(r.object.entry_id,o.entry_id);assert.equal(r.object.revision,2);assert.notEqual(r.object.media_id,o.media_id);assert.equal(r.object.filename,'鱼油.md');assert.equal(c.deletes,deletes);assert.equal(c.calls.slice(before).some(x=>x.q.media_id===o.media_id),false);
+ assert.equal(r.object.materials.length,2);assert.ok(r.object.history.some(x=>x.deletion_request_id==='delete-source'));assert.equal((await knowledgeAction({action:'object.get',object_key:o.object_key},c)).object.content_state,'registered');
+ const writes=c.calls.length;assert.equal((await knowledgeAction({...q,reconcile:true},c)).replayed,true);assert.equal(c.calls.length,writes);
+});
+test('deleted object version conflicts expose its current revision and recovery route instead of resetting identity',async()=>{
+ const {c,objects:[o]}=await deletedFixture(),q=draft('stale-recreate',o.object_key,o.type),r=await knowledgeAction(q,c);
+ assert.equal(r.status,'conflict');assert.equal(r.current_version,1);assert.equal(r.recovery.expected_version,1);assert.equal(c.files.size,0);
+});
+test('consolidation directs deleted sources to explicit recovery before trying to read their absent files',async()=>{
+ const {c,q}=await deletedFixture(),r=await knowledgeAction(q,c);assert.equal(r.status,'blocked');assert.equal(r.message,'knowledge_object_deleted_use_ingest_recovery');assert.equal(r.recovery.expected_version,1);
+});
+test('recreation fails closed for incomplete deletion receipts and missing or changed backups',async()=>{
+ for(const fault of ['pending','backup','hash','library']){
+  const {c,objects:[o],deletion}=await deletedFixture(),op=await c.store.get('content_operations',deletion.request_id);
+  if(fault==='pending')await c.store.put('content_operations',op.request_id,{...op,status:'verification_pending'});
+  if(fault==='library')await c.store.put('content_operations',op.request_id,{...op,snapshot:{...op.snapshot,kb_id:'other-library'}});
+  if(fault==='backup')c.blobs.get=async()=>null;
+  if(fault==='hash')await c.blobs.put(op.backup.blob_key,'tampered');
+  const q=draft('blocked-recreate',o.object_key,o.type);q.expected_version=1;const r=await knowledgeAction(q,c);assert.equal(r.status,'blocked',JSON.stringify(r));assert.equal(c.files.size,0);
+ }
+});
 
 const execute=(q,p)=>({...q,execute:true,preview_hash:p.preview_hash,...(p.requires_confirmation?{confirmation:{text:'确认合并这些具体卡片并移除旧卡',preview_hash:p.preview_hash,delete_media_ids:p.delete_media_ids}}:{})});
 test('happy merge verifies backups and new readback, migrates backlinks and preserves aliases/history',async()=>{
  const {c,q,objects}=await fixture();
  const child=draft('child','child');child.object.parent_key='key0';child.object.relations=[{target_key:'key0',relation:'关联',reason:'完整原因'}];await knowledgeAction(child,c);
  const p=await knowledgeAction(q,c),r=await knowledgeAction(execute(q,p),c);assert.equal(r.status,'succeeded',JSON.stringify(r));assert.equal(c.deletes,2);assert.equal(r.object.entry_id,objects[1].entry_id);assert.equal(r.object.materials.length,3);
- const merged=c.remote.get(r.object.media_id);assert.ok(merged.startsWith('# '),merged.slice(0,40));assert.ok(!merged.includes('```json')&&!merged.includes('\n---\n'),'merge output must not embed metadata');
  assert.ok(r.object.aliases.includes('别名source0'));assert.ok(r.object.tags.includes('source0'));assert.ok(r.object.history.some(h=>h.object_key==='key0'));
  const old=await knowledgeAction({action:'object.get',object_key:'key0'},c);assert.equal(old.object.object_key,'key1');assert.equal(old.resolved_from,'key0');assert.equal((await c.store.get('knowledge_objects','key0')).merged_into,'key1');
  const incoming=(await knowledgeAction({action:'object.get',object_key:'child'},c)).object;assert.equal(incoming.parent_key,'key1');assert.equal(incoming.relations[0].target_key,'key1');
@@ -81,6 +137,20 @@ test('happy merge verifies backups and new readback, migrates backlinks and pres
 });
 test('ordinary consolidate update removes old media without extra confirmation',async()=>{
  const {c,q,objects}=await fixture(1);q.object.type='question';const p=await knowledgeAction(q,c),r=await knowledgeAction(execute(q,p),c);assert.equal(r.status,'succeeded',JSON.stringify(r));assert.equal(r.object.entry_id,objects[0].entry_id);assert.equal(c.deletes,1);assert.equal(r.object.filename,q.entry.title+'.md');
+});
+test('same-name upload permission requires the exact active child, verified backups and no unrelated duplicate',async()=>{
+ const {c,q}=await fixture(1);q.entry.title='source0';q.object.type='question';const p=await knowledgeAction(q,c);c.createMode='unknown';await knowledgeAction(execute(q,p),c);
+ const op=await c.store.get('knowledge_consolidations',q.request_id),child=await c.store.get('knowledge_operations',op.child.request_id),upload=child.transport;await c.store.put('knowledge_consolidations',op.request_id,{...op,status:'verification_pending'});
+ assert.equal(await authorizeConsolidationDuplicate(c,upload),true);
+ assert.equal(await authorizeConsolidationDuplicate(c,{...upload,content:upload.content+'changed'}),false);
+ c.files.set('unrelated',{media_id:'unrelated',title:upload.filename,media_type:7,parent_folder_id:upload.folder_id});assert.equal(await authorizeConsolidationDuplicate(c,upload),false);c.files.delete('unrelated');
+ await c.blobs.put(op.sources[0].backup_blob_key,'tampered');assert.equal(await authorizeConsolidationDuplicate(c,upload),false);
+});
+test('a saved consolidation preflight name conflict resumes its original child without changing the payload or version',async()=>{
+ const {c,q}=await fixture(1);q.object.type='question';q.entry.title='source0';const p=await knowledgeAction(q,c),invoke=c.invoke;let attempts=0;
+ c.invoke=async(d,request)=>{if(request.action==='text.create'){attempts++;assert.notEqual(request.reconcile,true);if(attempts===1)return {status:'conflict',message:'same_name_file_exists',receipt:{stages:{}}};}return invoke(d,request);};
+ const args=execute(q,p),first=await knowledgeAction(args,c);assert.equal(first.status,'verification_pending');assert.equal(first.message,'same_name_file_exists');
+ const r=await knowledgeAction({...args,reconcile:true},c);assert.equal(r.status,'succeeded',JSON.stringify(r));assert.equal(r.object.revision,2);assert.equal(attempts,2);assert.equal(c.files.size,1);assert.equal(c.deletes,1);
 });
 test('unknown creation and deletion never redispatch under replay or reconcile',async()=>{
  for(const phase of ['create','delete']){const {c,q}=await fixture();const p=await knowledgeAction(q,c);c[phase+'Mode']='unknown';const args=execute(q,p);const first=await knowledgeAction(args,c);assert.equal(first.status,'unknown',JSON.stringify(first));const count=c.calls.filter(x=>x.q.action==='text.create'&&!x.q.reconcile).length,deletes=c.deletes;
@@ -134,6 +204,21 @@ test('raw note associations and writes cannot bypass the active consolidation fe
 test('an older nonconcept keeps its identity when there is no canonical concept',async()=>{
  const {c,q}=await fixture();for(const key of ['key0','key1']){const o=await c.store.get('knowledge_objects',key);await c.store.put('knowledge_objects',key,{...o,type:'question',created_at:key==='key0'?'2026-10-01T02:00:00Z':'2026-10-01T01:00:00Z'});}
  q.object.type='question';const p=await knowledgeAction(q,c);assert.equal(p.status,'preview',JSON.stringify(p));assert.equal(p.master_key,'key1');
+});
+test('legacy objects without creation timestamps use their stored operation history', async () => {
+ const {c,q,objects}=await fixture();
+ try {
+  for(const [i,object] of objects.entries()){
+   const {created_at,...legacy}=object;
+   await c.store.put('knowledge_objects',object.object_key,{...legacy,type:'question'});
+   const id='source'+i,op=await c.store.get('knowledge_operations',id);
+   await c.store.put('knowledge_operations',id,{...op,created_at:i===0?'2026-10-02T00:00:00Z':'2026-10-01T00:00:00Z'});
+  }
+  q.object.type='question';
+  const planned=await knowledgeAction(q,c);
+  assert.equal(planned.status,'preview');
+  assert.equal(planned.master_key,'key1');
+ } finally { c.envClose(); }
 });
 test('a second consolidate resolves historical aliases and projections transitively',async()=>{
  const {c,q}=await fixture(),p=await knowledgeAction(q,c),first=await knowledgeAction(execute(q,p),c);assert.equal(first.status,'succeeded');

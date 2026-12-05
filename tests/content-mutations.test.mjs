@@ -40,6 +40,26 @@ test('large index synchronization yields a durable cursor without repeating nati
  for(let i=0;i<10&&r.status!=='succeeded';i++)r=await api.contentAction('ima_delete_reconcile',{request_id:p.request_id},f.ctx);
  assert.equal(r.status,'succeeded',JSON.stringify(r));assert.equal(f.dispatches(),1);for(const {value} of (await f.ctx.store.list('cards',{limit:100})).items)assert.equal(value.current_content.state,'deleted_from_knowledge_base');f.env.close();
 });
+test('resuming a legacy index checkpoint rechecks the page when a preceding row is gone', async () => {
+ const f = await fixture();
+ try {
+  for (let i = 0; i < 20; i++) await f.ctx.store.put('cards', `unrelated-${i}`, {});
+  const p = await f.preview('legacy-index-offset');
+  assert.equal((await f.execute(p)).status, 'verification_pending');
+  const op = await f.ctx.store.get('content_operations', p.request_id);
+  // The old worker checked a preceding row that is now absent from the page.
+  op.index_sync = {collection_index: 1, cursor: '', offset: 1, rows_checked: 1, complete: false};
+  await f.ctx.store.put('content_operations', p.request_id, op);
+  await f.ctx.store.put('cards', 'remaining-first', {media_id: f.media_id});
+  let result;
+  for (let i = 0; i < 3 && result?.status !== 'succeeded'; i++) {
+   result = await api.contentAction('ima_delete_reconcile', {request_id: p.request_id}, f.ctx);
+  }
+  assert.equal(result.status, 'succeeded');
+  assert.equal((await f.ctx.store.get('cards', 'remaining-first')).current_content?.state, 'deleted_from_knowledge_base');
+  assert.equal(f.dispatches(), 1);
+ } finally { f.env.close(); }
+});
 test('a hanging read returns pending and releases the short lease while retaining its durable fence',async t=>{
  const f=await fixture(),p=await f.preview('read-timeout'),native=f.ctx.nativeFetcher;let signal;const started=new Promise(r=>signal=r);let hanging=true;
  f.ctx.nativeFetcher=async(url,options)=>{if(url.endsWith('/get_knowledge_list')&&JSON.parse(options.body).folder_id===''&&hanging){signal();return new Promise(()=>{});}return native(url,options);};

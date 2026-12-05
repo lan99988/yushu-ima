@@ -1,4 +1,5 @@
-import {D1Store,runOperation,sha256} from './storage.js';
+import {D1Store,listDocuments,runOperation,sha256} from './storage.js';
+import {ByteLimitError,readJson,textLengthInRange} from './ima-bytes.js';
 import {blobAccess,uploadBlob} from './blobs.js';
 import {invokeIma,IMA_WRITE_ACTIONS} from './ima.js';
 import {governance} from './governance.js';
@@ -13,8 +14,10 @@ import {moveAction,moveTools} from './moves.js';
 import {contentAction,contentTools} from './content-mutations.js';
 import {authorizeReplacementCreate} from './replacements.js';
 import {knowledgeAction,knowledgeTools,knowledgeTransportAllowed} from './knowledge.js';
+import {authorizeConsolidationDuplicate} from './consolidation-upload.js';
 import {discussionTool,discussionPrompt,discussionResource,readDiscussionResource,DISCUSSION_URI} from './discussion-prompt.js';
 
+const SERVICE_VERSION='2.6.2';
 const S=(description,extra={})=>({type:'string',description,...extra});
 const requestId=S('本次操作的稳定唯一请求号；恢复时沿用原号',{minLength:1,maxLength:200});
 const ident=label=>S(label+'，从真实查询结果取得',{minLength:1,maxLength:1024});
@@ -52,7 +55,7 @@ export function validateArgs(value,schema,path='arguments'){
     for(const k of schema.required||[])if(!Object.hasOwn(value,k))throw Error('缺少必填参数 '+k);
     for(const [k,v]of Object.entries(value)){if(!Object.hasOwn(schema.properties||{},k)){if(schema.additionalProperties===false)throw Error('不支持的参数 '+k);continue;}validateArgs(v,schema.properties[k],path+'.'+k);}
   }else if(schema.type==='string'){
-    if(typeof value!=='string'||!value.isWellFormed()||[...value].length<(schema.minLength||0)||[...value].length>(schema.maxLength||10000000)||schema.pattern&&!new RegExp(schema.pattern).test(value))throw Error(path+' 字符串无效');
+    if(typeof value!=='string'||!value.isWellFormed()||!textLengthInRange(value,schema.minLength||0,schema.maxLength||10000000)||schema.pattern&&!new RegExp(schema.pattern).test(value))throw Error(path+' 字符串无效');
   }else if(schema.type==='integer'){
     if(!Number.isInteger(value)||value<(schema.minimum??Number.MIN_SAFE_INTEGER)||value>(schema.maximum??Number.MAX_SAFE_INTEGER))throw Error(path+' 整数范围无效');
   }else if(schema.type==='boolean'){if(typeof value!=='boolean')throw Error(path+' 必须是布尔值');}
@@ -68,7 +71,20 @@ const json=(body,status=200)=>Response.json(body,{status,headers:{'cache-control
 function bridgeAllowed(request,env){const actual=request.headers.get('x-ima-bridge-token')||'',expected=env.IMA_CLOUD_BRIDGE_TOKEN||'';if(!expected||actual.length!==expected.length)return false;let different=0;for(let i=0;i<actual.length;i++)different|=actual.charCodeAt(i)^expected.charCodeAt(i);return different===0;}
 function authenticated(request){return !!request.headers.get('oai-authenticated-user-id');}
 function originAllowed(request){const origin=request.headers.get('origin');return !origin||origin===new URL(request.url).origin;}
-async function bodyJson(request){const text=await request.text();if(new TextEncoder().encode(text).length>12*1024*1024)throw Error('JSON请求超过12MiB，请把大材料作为附件上传');const q=JSON.parse(text);if(!q||typeof q!=='object'||Array.isArray(q))throw Error('JSON对象必填');return q;}
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const JSON_LIMIT = 12 * 1024 * 1024;
+async function requestJson(request) {
+  try { return await readJson(request.body, JSON_LIMIT); }
+  catch (error) {
+    const tooLarge = error instanceof ByteLimitError;
+    throw Object.assign(Error(tooLarge ? 'JSON请求超过12MiB，请把大材料作为附件上传' : 'JSON请求无效'), {httpStatus: tooLarge ? 413 : 400});
+  }
+}
+async function bodyJson(request) {
+  const body = await requestJson(request);
+  if (!isRecord(body)) throw Object.assign(Error('JSON对象必填'), {httpStatus: 400});
+  return body;
+}
 export function context(env,workspace='formal'){
   const base=new D1Store(env.DB),store=scopedStore(base,workspace),blobs=blobAccess(env.BUCKET);
   const ctx={env,store,blobs,baseStore:base,workspace};
@@ -93,7 +109,7 @@ export function context(env,workspace='formal'){
         }
       }
     }
-    return runOperation(domain,q,{store:base,blobs,env,provider:invokeIma});
+    return runOperation(domain,q,{store:base,blobs,env,provider:invokeIma,authorizeSameNameReplacement:request=>authorizeConsolidationDuplicate(ctx,request)});
   };
   return ctx;
 }
@@ -112,8 +128,11 @@ function mapped(name,a){
     case 'ima_list_knowledge_bases':return ['kb',{action:'kb.addable',...args}];
     case 'ima_search_knowledge_bases':return ['kb',{action:'kb.list',...args}];
     case 'ima_get_knowledge_bases':return ['kb',{action:'kb.get',ids:args.ids}];
-    case 'ima_browse_knowledge':return ['kb',{action:'folder.list',kb_id:args.knowledge_base_id,...(args.folder_id!==undefined?{folder_id:args.folder_id}:{})}];
-    case 'ima_search_knowledge':return ['kb',{action:'knowledge.search',kb_id:args.knowledge_base_id,query:args.query}];
+    case 'ima_browse_knowledge':
+    case 'ima_search_knowledge':{
+      const {knowledge_base_id: kb_id, ...rest} = args;
+      return ['kb',{...rest,kb_id,action:name==='ima_browse_knowledge'?'folder.list':'knowledge.search'}];
+    }
     case 'ima_get_media_info':return ['kb',{action:'media.info',...args}];
     case 'ima_import_webpages':return ['kb',{action:'url.import',kb_id:args.knowledge_base_id,folder_id:args.folder_id,urls:args.urls,...extra,execute:true}];
     case 'ima_attach_note_to_knowledge':return ['kb',{action:'note.associate',kb_id:args.knowledge_base_id,note_id:args.note_id,title:args.title,folder_id:args.folder_id,...extra,execute:true}];
@@ -145,10 +164,10 @@ export async function dispatch(name,args,ctx){
   if(name==='ima_verify_connection')return sessionAction('verify',{},ctx);
   if(name==='ima_finish_connection')return finishAuthorization(args.envelope,ctx);
   if(name==='ima_connection_status')return sessionAction('status',{},ctx);
-  if(['ima_folder_plan','ima_folder_apply','ima_list_directories'].includes(name)){
+  if(['ima_folder_policy','ima_folder_plan','ima_folder_apply','ima_list_directories'].includes(name)){
     const {workspace='formal',...q}=args,actual=workspace===ctx.workspace?ctx:context(ctx.env,workspace);
     if(name!=='ima_list_directories'&&(await ctx.baseStore.get('settings','migration'))?.frozen)return {status:'blocked',message:'迁移期间暂停目录变更'};
-    return directoryAction(name==='ima_folder_plan'?'plan':name==='ima_folder_apply'?'apply':'list',q,actual);
+    return directoryAction(name==='ima_folder_policy'?'policy':name==='ima_folder_plan'?'plan':name==='ima_folder_apply'?'apply':'list',q,actual);
   }
   if(name==='ima_hash_text')return {status:'succeeded',sha256:await sha256(args.content),encoding:'UTF-8'};
   if(name.startsWith('ima_card_')){
@@ -168,11 +187,15 @@ export async function dispatch(name,args,ctx){
 }
 async function mcp(request,env,bridgeAuthenticated=false){
   if(request.method!=='POST')return json({error:'POST JSON-RPC required'},405);
-  const message=await bodyJson(request),{id=null,method,params={}}=message;
-  if(message.jsonrpc!=='2.0'||typeof method!=='string'||!params||typeof params!=='object')return json({jsonrpc:'2.0',id,error:{code:-32600,message:'Invalid request'}},400);
+  let message;
+  try { message = await requestJson(request); }
+  catch (error) { return json({jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Parse error'}}, error.httpStatus); }
+  const {id=null,method,params={}} = isRecord(message) ? message : {};
+  const validId = id === null || typeof id === 'string' || Number.isFinite(id);
+  if(message?.jsonrpc!=='2.0'||!validId||typeof method!=='string'||!params||typeof params!=='object')return json({jsonrpc:'2.0',id:validId?id:null,error:{code:-32600,message:'Invalid request'}},400);
   const ok=result=>json({jsonrpc:'2.0',id,result});
   if(method==='server/discover')return ok({supportedVersions:['2026-07-28'],capabilities:{tools:{},resources:{}}});
-  if(method==='initialize')return ok({protocolVersion:params.protocolVersion||'2025-03-26',capabilities:{tools:{},resources:{}},serverInfo:{name:'ima-knowledge-cloud',version:'2.6.1'},instructions:'在已选择本插件的讨论中，形成可复用的结论、解释、方法或经验后先完成实质回答，再以ima_offer_knowledge_save展示归纳入库按钮；同主题每次继续追问并答完后再次展示。不按轮数或字数机械触发。展示和继续追问不授权写入；用户点击按钮或明确要求入库后才沿统一流程保存截至最新一轮的同主题讨论。保存完成后有新知识才再次提示，闲聊、澄清及无新内容的确认不提示；用户要求停止提示时遵从。宿主未显示按钮时用一句可回复的文字提示，不伪装已显示按钮。每次保存或补充先调用ima_knowledge_policy核对真实能力和目标绑定，并结合ima_knowledge_search及原生检索读取候选全文。没有相同对象才用ima_knowledge_ingest新建；已有已登记主卡更新和多卡归并使用ima_knowledge_consolidate，先预览再按实际授权执行。概念标题只用名称，独立问题用完整问句；同一具体事物整合成完整主卡，保留来源、论证、分歧及历史。多张既有卡移除和重大改写先展示具体方案取得真实用户确认。verification_pending沿原request_id和完整载荷reconcile分段继续，不另起写入；成功收据、主卡读回及相应清理/索引核验齐全才完成。未登记旧卡或能力未就绪时保留预览。archive保留原貌，图片及目录仍遵守独立门禁。'});
+  if(method==='initialize')return ok({protocolVersion:params.protocolVersion||'2025-03-26',capabilities:{tools:{},resources:{}},serverInfo:{name:'ima-knowledge-cloud',version:SERVICE_VERSION},instructions:'在已选择本插件的讨论中，形成可复用的结论、解释、方法或经验后先完成实质回答，再以ima_offer_knowledge_save展示归纳入库按钮；同主题每次继续追问并答完后再次展示。不按轮数或字数机械触发。展示和继续追问不授权写入；用户点击按钮或明确要求入库后才沿统一流程保存截至最新一轮的同主题讨论。保存完成后有新知识才再次提示，闲聊、澄清及无新内容的确认不提示；用户要求停止提示时遵从。宿主未显示按钮时用一句可回复的文字提示，不伪装已显示按钮。每次保存或补充先调用ima_knowledge_policy核对真实能力和目标绑定，并结合ima_knowledge_search及原生检索读取候选全文。没有相同对象才用ima_knowledge_ingest新建；已有已登记主卡更新和多卡归并使用ima_knowledge_consolidate，先预览再按实际授权执行。概念标题只用名称，独立问题用完整问句；同一具体事物整合成完整主卡，保留来源、论证、分歧及历史。多张既有卡移除和重大改写先展示具体方案取得真实用户确认。verification_pending沿原request_id和完整载荷reconcile分段继续，不另起写入；成功收据、主卡读回及相应清理/索引核验齐全才完成。未登记旧卡或能力未就绪时保留预览。archive保留原貌，图片及目录仍遵守独立门禁。'});
   if(method.startsWith('notifications/'))return new Response(null,{status:202});
   if(method==='ping')return ok({});
   if(method==='tools/list')return ok({tools:TOOLS.map(({name,description,inputSchema,annotations,title,_meta})=>({name,description,inputSchema,annotations,...(title?{title}:{}),...(_meta?{_meta}:{})}))});
@@ -253,7 +276,7 @@ export default {
           return json(await governance(q.action,q,ctx));
         }
         if(domain==='directories'){
-          const {workspace='formal',action,...args}=q;const name=action==='plan'?'ima_folder_plan':action==='apply'?'ima_folder_apply':action==='list'?'ima_list_directories':null;const def=TOOLS.find(t=>t.name===name);if(!def)return json({status:'unsupported'});validateArgs({...args,workspace},def.inputSchema);return json(await dispatch(name,{...args,workspace},ctx));
+          const {workspace='formal',action,...args}=q;const name=action==='policy'?'ima_folder_policy':action==='plan'?'ima_folder_plan':action==='apply'?'ima_folder_apply':action==='list'?'ima_list_directories':null;const def=TOOLS.find(t=>t.name===name);if(!def)return json({status:'unsupported'});validateArgs({...args,workspace},def.inputSchema);return json(await dispatch(name,{...args,workspace},ctx));
         }
         if(domain==='moves'){
           const {action,workspace='formal',...args}=q;
@@ -263,14 +286,14 @@ export default {
         if(domain==='cards'){
           const {workspace='formal',action,...args}=q;
           if(action==='cards.list'){
-            const actual=workspace==='isolated'?context(env,'isolated'):ctx;const cards=[];let cursor='';
-            do{const page=await actual.store.list('cards',{limit:100,cursor});for(const {value:row} of page.items){
+            const actual=workspace==='isolated'?context(env,'isolated'):ctx;const cards=[];
+            for await(const {value:row} of listDocuments(actual.store,'cards')){
               if(row.task_id!==args.task_id)continue;
               const item={...row};
               if(row.review_key){const obj=await actual.blobs.get(row.review_key);if(obj)item.review_source=JSON.parse(await obj.text()).mode;}
               if(row.publication_key){const obj=await actual.blobs.get(row.publication_key);if(obj){const pub=JSON.parse(await obj.text()),op=await ctx.baseStore.get('operations',pub.request_id);item.publication={entry_id:row.entry_id,version:row.entry_version||pub.governance_request.entry.version,media_id:row.media_id,request_id:pub.request_id,receipt:op?.receipt};}}
               cards.push(item);
-            }cursor=page.has_more?page.next_cursor:'';}while(cursor);
+            }
             return json({status:'succeeded',cards});
           }
           return json(await dispatch('ima_card_'+String(action).replace(/^card\./,''),{...args,workspace},ctx));
@@ -278,7 +301,7 @@ export default {
       }
       if(path==='/api/overview'&&request.method==='GET'){
         const p=await governance('policy.get',{},ctx),b=await governance('bindings.get',{},ctx),service=await ctx.store.get('settings','service');
-        return json({status:p.status==='succeeded'&&b.status==='succeeded'?'succeeded':'unavailable',version:'2.5.2',policy_version:p.policy?.policy_version||null,knowledge_base:b.bindings?.kb_name||null,service,material_storage:'private',migration:await ctx.store.get('settings','migration')});
+        return json({status:p.status==='succeeded'&&b.status==='succeeded'?'succeeded':'unavailable',version:SERVICE_VERSION,policy_version:p.policy?.policy_version||null,knowledge_base:b.bindings?.kb_name||null,service,material_storage:'private',migration:await ctx.store.get('settings','migration')});
       }
       if(path==='/api/directories'&&request.method==='GET')return json(await directoryAction('list',{},ctx));
       if(path==='/api/ima-session/status'&&request.method==='GET')return json(await sessionAction('status',{},ctx));
@@ -286,6 +309,6 @@ export default {
       if(path==='/api/pending'&&request.method==='GET')return json(await cardAction('list_pending',{limit:50},ctx));
       if(path==='/api/check'&&request.method==='POST')return json(await ctx.invoke('kb',{action:'kb.addable'}));
       return json({status:'not_found'},404);
-    }catch(e){return json({status:'unavailable',message:clean(e.message,env,4000)},503);}
+    }catch(e){return json({status:e.httpStatus?'invalid_input':'unavailable',message:clean(e.message,env,4000)},e.httpStatus||503);}
   }
 };

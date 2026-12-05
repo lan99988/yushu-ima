@@ -127,6 +127,12 @@ function uploadHarness(bytes=new TextEncoder().encode('hello'),extra={}){
  h.objects.set('b',bytes);return {...h,cred};
 }
 const uploadQ={action:'file.upload',kb_id:'k',blob_id:'b',filename:'x.txt',execute:true,request_id:'upload'};
+test('same-name text replacement is allowed only by a trusted host callback, never by request flags',async()=>{
+ const routes={check_repeated_names:b=>ok({results:b.params.map(x=>({name:x.name,is_repeated:true}))})};
+ const q={action:'text.create',kb_id:'k',filename:'x.txt',content:'hello',execute:true,request_id:'same-name'};
+ const denied=uploadHarness(undefined,routes);assert.equal((await invoke('kb',{...q,allow_same_name:true},denied.ctx)).status,'conflict');assert.equal(denied.calls.some(x=>x.path==='create_media'),false);
+ const allowed=uploadHarness(undefined,routes);allowed.ctx.authorizeSameNameReplacement=async()=>true;const r=await invoke('kb',q,allowed.ctx);assert.equal(r.status,'succeeded',r.message);
+});
 test('upload uses decimal-string credentials, correct COS HMAC and byte-exact readback',async()=>{
  const h=uploadHarness();const r=await invoke('kb',uploadQ,h.ctx);assert.equal(r.status,'succeeded',r.message);assert.equal(r.receipt.input_sha256,sha('hello'));assert.deepEqual(r.resource.media_ids,['m']);
  for(const endpoint of ['create_media','object','add_knowledge'])assert.ok(h.calls.find(x=>x.path===endpoint).stages>0);

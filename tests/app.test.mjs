@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import app,{context} from '../worker/app.js';import {runtime} from './fixtures/runtime.mjs';
+import app,{context,validateArgs} from '../worker/app.js';import {runtime} from './fixtures/runtime.mjs';
 async function rpc(env,method,params={},auth=true){const r=await app.fetch(new Request('https://site.test/mcp',{method:'POST',headers:{'content-type':'application/json',...(auth?{'oai-authenticated-user-id':'owner'}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),env);return {r,b:await r.json()};}
 test('v2 tool discovery exposes retained reads, stable writes, cloud cards and recoverable deletion',async()=>{
  const {b}=await rpc(runtime(),'tools/list');const tools=b.result.tools;
@@ -15,6 +15,60 @@ test('MCP and bridge do not accept anonymous or cross-origin writes',async()=>{
 });
 test('missing request ID and unknown fields fail before dispatch',async()=>{
  for(const args of [{content:'text'},{content:'text',request_id:'one',baseUrl:'https://attacker.invalid'}]){const {b}=await rpc(runtime(),'tools/call',{name:'ima_create_note',arguments:args});assert.equal(b.result.isError,true);}
+});
+test('malformed JSON receives a protocol error on both MCP endpoints', async () => {
+ const env = runtime();
+ try {
+  for (const path of ['/mcp', '/bridge/v1/mcp']) {
+   const response = await app.fetch(new Request('https://site.test' + path, {
+    method: 'POST', headers: {'x-ima-bridge-token': 'bridge-test'}, body: '{"jsonrpc":',
+   }), env);
+   assert.equal(response.status, 400);
+   assert.deepEqual(await response.json(), {jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Parse error'}});
+  }
+ } finally { env.close(); }
+});
+
+test('a malformed direct text create does not strand the destination lock', async () => {
+ const env = runtime();
+ try {
+  const ctx = context(env);
+  await ctx.store.put('settings', 'service', {ready: true});
+  const send = async args => (await app.fetch(new Request('https://site.test/bridge/v1/kb', {
+   method: 'POST', headers: {'x-ima-bridge-token': 'bridge-test'}, body: JSON.stringify(args),
+  }), env)).json();
+  for (const [i, content] of [undefined, 123].entries()) {
+   const result = await send({action: 'text.create', kb_id: 'fixture-library', filename: 'fixture.md', request_id: `invalid-${i}`, execute: true, content});
+   assert.equal(result.status, 'invalid_input');
+   assert.deepEqual((await ctx.store.list('locks')).items, []);
+  }
+ } finally { env.close(); }
+});
+
+test('MCP text length is measured in Unicode scalars at both bounds', () => {
+ assert.doesNotThrow(() => validateArgs('😀', {type: 'string', minLength: 1, maxLength: 1}));
+ assert.throws(() => validateArgs('😀', {type: 'string', minLength: 2}), /字符串无效/);
+ assert.throws(() => validateArgs('甲😀乙', {type: 'string', maxLength: 2}), /字符串无效/);
+ assert.throws(() => validateArgs('\ud800', {type: 'string'}), /字符串无效/);
+});
+
+test('MCP resumes knowledge search at the requested cursor and keeps note sort order', async t => {
+ const env = runtime();
+ const calls = [];
+ t.mock.method(globalThis, 'fetch', async (url, init) => {
+  const args = JSON.parse(init.body);
+  calls.push(args);
+  const data = url.endsWith('/search_knowledge') ? {info_list: []} : {note_book_list: [], is_end: true};
+  return Response.json({code: 0, data});
+ });
+ try {
+  const search = await rpc(env, 'tools/call', {name: 'ima_search_knowledge', arguments: {knowledge_base_id: 'kb', query: '词', cursor: 'continue'}});
+  assert.equal(search.b.result.isError, undefined);
+  const notes = await rpc(env, 'tools/call', {name: 'ima_list_notes', arguments: {sort_type: 2}});
+  assert.equal(notes.b.result.isError, undefined);
+  assert.equal(calls[0].cursor, 'continue');
+  assert.equal(calls[1].sort_type, 2);
+ } finally { env.close(); }
 });
 test('private blob upload validates bytes and produces only protected downloads',async()=>{
  const env=runtime(),bytes=new TextEncoder().encode('中文正文');const headers={'oai-authenticated-user-id':'owner','content-type':'text/plain','content-length':String(bytes.length)};
